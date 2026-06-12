@@ -1,0 +1,172 @@
+import os
+import json
+import time
+import logging
+import asyncio
+import requests
+from datetime import datetime
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram.ext import Application, CommandHandler, CallbackQueryHandler, ContextTypes
+ 
+logging.basicConfig(format="%(asctime)s - %(name)s - %(levelname)s - %(message)s", level=logging.INFO)
+logger = logging.getLogger(__name__)
+ 
+DATA_FILE = "searches.json"
+ 
+def load_data():
+    if os.path.exists(DATA_FILE):
+        with open(DATA_FILE, "r") as f:
+            return json.load(f)
+    return {}
+ 
+def save_data(data):
+    with open(DATA_FILE, "w") as f:
+        json.dump(data, f, indent=2, ensure_ascii=False)
+ 
+VINTED_BASE = "https://www.vinted.fr"
+VINTED_API = "https://www.vinted.fr/api/v2"
+HEADERS = {"User-Agent": "Mozilla/5.0", "Accept": "application/json", "Referer": "https://www.vinted.fr/"}def search_vinted(query, max_price=None, min_price=None, size=None):
+    session = requests.Session()
+    session.get(VINTED_BASE, headers=HEADERS, timeout=10)
+    params = {"search_text": query, "order": "newest_first", "per_page": 20}
+    if max_price: params["price_to"] = max_price
+    if min_price: params["price_from"] = min_price
+    try:
+        resp = session.get(f"{VINTED_API}/items", params=params, headers=HEADERS, timeout=15)
+        if resp.status_code == 200:
+            return resp.json().get("items", [])
+    except Exception as e:
+        logger.error(f"Erreur: {e}")
+    return []
+ 
+def format_item(item):
+    title = item.get("title", "Sans titre")
+    price = item.get("price", "?")
+    brand = item.get("brand_title", "")
+    url = f"{VINTED_BASE}/items/{item.get('id')}"
+    return f"✨ *{title}*\n👕 {brand}\n💶 *{price} €*\n🔗 [Voir l'annonce]({url})"
+ 
+def parse_query(text):
+    parts = text.split()
+    query_parts, max_price, min_price, size = [], None, None, None
+    for part in parts:
+        low = part.lower()
+        if low.startswith("prix_max:"):
+            try: max_price = float(low.split(":")[1])
+            except: pass
+        elif low.startswith("prix_min:"):
+            try: min_price = float(low.split(":")[1])
+            except: pass
+        elif low.startswith("taille:"): size = part.split(":")[1]
+        else: query_parts.append(part)
+    return " ".join(query_parts), max_price, min_price, sizeasync def cmd_start(update, ctx):
+    await update.message.reply_html(f"👋 Salut <b>{update.effective_user.first_name}</b> !\n\n🛍 Je surveille Vinted pour toi !\n\n• /ajouter — Créer une alerte\n• /mes_alertes — Voir tes alertes\n• /supprimer — Supprimer une alerte\n• /chercher — Recherche manuelle")
+ 
+async def cmd_chercher(update, ctx):
+    if not ctx.args:
+        await update.message.reply_text("❌ Usage : /chercher [recherche]")
+        return
+    query, max_price, min_price, size = parse_query(" ".join(ctx.args))
+    msg = await update.message.reply_text(f"🔍 Recherche de « {query} »…")
+    items = search_vinted(query, max_price, min_price, size)
+    if not items:
+        await msg.edit_text("😕 Aucun résultat trouvé.")
+        return
+    await msg.edit_text(f"✅ {len(items)} résultat(s) pour « {query} » :")
+    for item in items[:5]:
+        try:
+            thumb = item.get("photos", [{}])[0].get("url", "")
+            caption = format_item(item)
+            if thumb: await update.message.reply_photo(photo=thumb, caption=caption, parse_mode="Markdown")
+            else: await update.message.reply_text(caption, parse_mode="Markdown")
+        except Exception as e:
+            logger.error(f"Erreur: {e}")
+ 
+async def cmd_ajouter(update, ctx):
+    uid = str(update.effective_user.id)
+    if not ctx.args:
+        await update.message.reply_text("❌ Usage : /ajouter [recherche]\nEx : /ajouter Nike Air Max prix_max:80")
+        return
+    query, max_price, min_price, size = parse_query(" ".join(ctx.args))
+    data = load_data()
+    if uid not in data: data[uid] = {"alerts": []}
+    alert = {"id": int(time.time()), "query": query, "max_price": max_price, "min_price": min_price, "size": size, "seen_ids": []}
+    data[uid]["alerts"].append(alert)
+    save_data(data)
+    await update.message.reply_text(f"✅ Alerte créée pour « *{query}* » 🔔", parse_mode="Markdown")
+ 
+async def cmd_mes_alertes(update, ctx):
+    uid = str(update.effective_user.id)
+    alerts = load_data().get(uid, {}).get("alerts", [])
+    if not alerts:
+        await update.message.reply_text("📭 Aucune alerte active.\nUtilise /ajouter !")
+        return
+    lines = ["📋 *Tes alertes :*\n"]
+    for i, a in enumerate(alerts, 1):
+        lines.append(f"{i}. 🔍 *{a['query']}*" + (f" (max {a['max_price']}€)" if a.get("max_price") else ""))
+    await update.message.reply_text("\n".join(lines), parse_mode="Markdown")
+ 
+async def cmd_supprimer(update, ctx):
+    uid = str(update.effective_user.id)
+    alerts = load_data().get(uid, {}).get("alerts", [])
+    if not alerts:
+        await update.message.reply_text("📭 Aucune alerte à supprimer.")
+        return
+    keyboard = [[InlineKeyboardButton(f"🗑 {a['query']}", callback_data=f"del:{a['id']}")] for a in alerts]
+    keyboard.append([InlineKeyboardButton("❌ Annuler", callback_data="del:cancel")])
+    await update.message.reply_text("Quelle alerte supprimer ?", reply_markup=InlineKeyboardMarkup(keyboard))
+ 
+async def callback_supprimer(update, ctx):
+    query = update.callback_query
+    await query.answer()
+    uid = str(update.effective_user.id)
+    if query.data == "del:cancel":
+        await query.edit_message_text("✅ Annulé.")
+        return
+    alert_id = int(query.data.split(":")[1])
+    data = load_data()
+    data[uid]["alerts"] = [a for a in data[uid]["alerts"] if a["id"] != alert_id]
+    save_data(data)
+    await query.edit_message_text("✅ Alerte supprimée !")async def surveillance_loop(app):
+    while True:
+        try:
+            data = load_data()
+            for uid, user_data in data.items():
+                for alert in user_data.get("alerts", []):
+                    items = search_vinted(alert["query"], alert.get("max_price"), alert.get("min_price"), alert.get("size"))
+                    new_items = [i for i in items if str(i["id"]) not in alert.get("seen_ids", [])]
+                    for item in new_items[:3]:
+                        try:
+                            thumb = item.get("photos", [{}])[0].get("url", "")
+                            caption = f"🔔 *Nouvelle annonce* pour « {alert['query']} »\n\n" + format_item(item)
+                            if thumb: await app.bot.send_photo(chat_id=uid, photo=thumb, caption=caption, parse_mode="Markdown")
+                            else: await app.bot.send_message(chat_id=uid, text=caption, parse_mode="Markdown")
+                            alert.setdefault("seen_ids", []).append(str(item["id"]))
+                        except Exception as e:
+                            logger.error(f"Erreur notif: {e}")
+                    alert["seen_ids"] = alert.get("seen_ids", [])[-200:]
+            save_data(data)
+        except Exception as e:
+            logger.error(f"Erreur surveillance: {e}")
+        await asyncio.sleep(300)
+ 
+async def post_init(app):
+    asyncio.create_task(surveillance_loop(app))
+ 
+def main():
+    token = os.environ.get("TELEGRAM_BOT_TOKEN")
+    if not token:
+        print("❌ TELEGRAM_BOT_TOKEN manquant !")
+        return
+    app = Application.builder().token(token).build()
+    app.add_handler(CommandHandler("start", cmd_start))
+    app.add_handler(CommandHandler("chercher", cmd_chercher))
+    app.add_handler(CommandHandler("ajouter", cmd_ajouter))
+    app.add_handler(CommandHandler("mes_alertes", cmd_mes_alertes))
+    app.add_handler(CommandHandler("supprimer", cmd_supprimer))
+    app.add_handler(CallbackQueryHandler(callback_supprimer, pattern=r"^del:"))
+    app.post_init = post_init
+    app.run_polling()
+ 
+if __name__ == "__main__":
+    main()
